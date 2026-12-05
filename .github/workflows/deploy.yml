@@ -1,0 +1,128 @@
+
+name: Build and Deploy QLabsinfo Website
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE_NAME: ghcr.io/qlabsinfo/qlabsinfo-website
+
+jobs:
+  build:
+    name: Build and Push Docker Image
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and Push Image
+        run: |
+          docker build \
+            -t $IMAGE_NAME:latest \
+            -t $IMAGE_NAME:${GITHUB_SHA} \
+            .
+          docker push $IMAGE_NAME:latest
+          docker push $IMAGE_NAME:${GITHUB_SHA}
+
+  deploy:
+    name: Deploy to OCI VM
+    runs-on: ubuntu-latest
+    needs: build
+
+    steps:
+      - name: Configure SSH
+        env:
+          VM_SSH_KEY: ${{ secrets.VM_SSH_KEY }}
+          VM_KNOWN_HOSTS: ${{ secrets.VM_KNOWN_HOSTS }}
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$VM_SSH_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          printf '%s\n' "$VM_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+
+      - name: Deploy website
+        env:
+          VM_HOST: ${{ secrets.VM_HOST }}
+          VM_USER: ${{ secrets.VM_USER }}
+        run: |
+          ssh -i ~/.ssh/id_ed25519 "$VM_USER@$VM_HOST" \
+            'bash -s' <<'REMOTE'
+          set -euo pipefail
+
+          IMAGE="ghcr.io/qlabsinfo/qlabsinfo-website:latest"
+          CONTAINER="qlabsinfo-website"
+          BACKUP="qlabsinfo-website-previous"
+
+          echo "Pulling latest website image..."
+          docker pull "$IMAGE"
+
+          # Preserve the currently running container for rollback.
+          if docker container inspect "$BACKUP" >/dev/null 2>&1; then
+            docker rm -f "$BACKUP"
+          fi
+
+          if docker container inspect "$CONTAINER" >/dev/null 2>&1; then
+            docker stop "$CONTAINER"
+            docker rename "$CONTAINER" "$BACKUP"
+          fi
+
+          echo "Starting new website container..."
+          if ! docker run -d \
+            --name "$CONTAINER" \
+            --restart unless-stopped \
+            -p 80:80 \
+            "$IMAGE"; then
+            if docker container inspect "$BACKUP" >/dev/null 2>&1; then
+              docker rename "$BACKUP" "$CONTAINER"
+              docker start "$CONTAINER"
+            fi
+            exit 1
+          fi
+
+          # Verify that the new website responds.
+          SUCCESS=0
+          for i in {1..15}; do
+            if curl -fsS http://127.0.0.1/ >/dev/null; then
+              SUCCESS=1
+              break
+            fi
+            sleep 2
+          done
+
+          if [ "$SUCCESS" -ne 1 ]; then
+            echo "New deployment failed. Rolling back..."
+            docker rm -f "$CONTAINER"
+
+            if docker container inspect "$BACKUP" >/dev/null 2>&1; then
+              docker rename "$BACKUP" "$CONTAINER"
+              docker start "$CONTAINER"
+            fi
+
+            exit 1
+          fi
+
+          echo "Website deployment successful."
+
+          if docker container inspect "$BACKUP" >/dev/null 2>&1; then
+            docker rm -f "$BACKUP"
+          fi
+
+          docker image prune -f
+          REMOTE
