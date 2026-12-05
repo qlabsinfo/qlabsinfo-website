@@ -73,33 +73,40 @@ jobs:
           echo "Pulling latest website image..."
           docker pull "$IMAGE"
 
-          # Preserve the currently running container for rollback.
+          # Remove any previous backup.
           if docker container inspect "$BACKUP" >/dev/null 2>&1; then
             docker rm -f "$BACKUP"
           fi
 
+          # Preserve the currently running container.
           if docker container inspect "$CONTAINER" >/dev/null 2>&1; then
             docker stop "$CONTAINER"
             docker rename "$CONTAINER" "$BACKUP"
           fi
 
           echo "Starting new website container..."
+
           if ! docker run -d \
             --name "$CONTAINER" \
             --restart unless-stopped \
-            -p 80:80 \
+            -p 127.0.0.1:8080:80 \
             "$IMAGE"; then
+
+            echo "Container startup failed. Rolling back..."
+
             if docker container inspect "$BACKUP" >/dev/null 2>&1; then
               docker rename "$BACKUP" "$CONTAINER"
               docker start "$CONTAINER"
             fi
+
             exit 1
           fi
 
-          # Verify that the new website responds.
+          # Verify the new website responds.
           SUCCESS=0
+
           for i in {1..15}; do
-            if curl -fsS http://127.0.0.1/ >/dev/null; then
+            if curl -fsS http://127.0.0.1:8080/ >/dev/null; then
               SUCCESS=1
               break
             fi
@@ -107,7 +114,8 @@ jobs:
           done
 
           if [ "$SUCCESS" -ne 1 ]; then
-            echo "New deployment failed. Rolling back..."
+            echo "Health check failed. Rolling back..."
+
             docker rm -f "$CONTAINER"
 
             if docker container inspect "$BACKUP" >/dev/null 2>&1; then
@@ -120,9 +128,11 @@ jobs:
 
           echo "Website deployment successful."
 
+          # Remove backup after successful deployment.
           if docker container inspect "$BACKUP" >/dev/null 2>&1; then
             docker rm -f "$BACKUP"
           fi
 
           docker image prune -f
+
           REMOTE
